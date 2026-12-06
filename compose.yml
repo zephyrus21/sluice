@@ -1,6 +1,6 @@
 # Everything locally: `docker compose up --build` (or `make up`)
 # Sluice :8080 (API key "dev"), metrics :9090, ClickHouse :8123 (UI at /play, user/password dev/dev).
-# Tenant "acme" also goes to the fake Meta server: `docker compose logs -f fake-meta`.
+# Meta: pixels in dev/destinations.toml, tokens in .env (see the .example files; `make up` creates the toml).
 # Load test: `docker compose --profile load run --rm k6` (RATE=2000 by default).
 services:
   sluice:
@@ -12,12 +12,12 @@ services:
       SLUICE_CLICKHOUSE_USER: dev
       SLUICE_CLICKHOUSE_PASSWORD: dev
       SLUICE_DESTINATIONS: /config/destinations.toml
-      META_TOKEN_ACME: fake-token
+    env_file:
+      - path: .env
+        required: false
     depends_on:
       clickhouse:
         condition: service_healthy
-      fake-meta:
-        condition: service_started
     volumes:
       - sluice-data:/data
       - ./dev/destinations.toml:/config/destinations.toml:ro
@@ -39,14 +39,6 @@ services:
       - clickhouse-data:/var/lib/clickhouse
     ports:
       - "8123:8123"
-
-  fake-meta:
-    image: python:3.13-alpine
-    command: ["python", "-u", "/app/fake_meta.py"]
-    volumes:
-      - ./dev/fake_meta.py:/app/fake_meta.py:ro
-    ports:
-      - "8999:8999" # so a natively run sluice (make run) can reach it
 
   # UI (`make ui`): Grafana :3000 (dashboard "Sluice"), playground :8088. Both reach sluice on the host,
   # so they work with `make run` and `make up`.

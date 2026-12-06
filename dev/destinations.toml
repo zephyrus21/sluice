@@ -1,8 +1,12 @@
-# Meta destination for local runs, pointed at the fake Meta server in compose.yml.
+# Meta Conversions API destinations. `make run` / `make up` copy this to dev/destinations.toml (gitignored);
+# put your pixels there and each token in .env (also gitignored). Never put a token in this file.
 [meta]
-base_url = "http://fake-meta:8999"
+# api_version = "v26.0"   # Graph API version (default shown)
+# max_rps = 50            # requests per second across all pixels
 
-[[meta.pixels]]
-tenant_id = "acme"
-pixel_id = "1234567890"
-access_token_env = "META_TOKEN_ACME"
+# One entry per tenant. Events for tenants without a pixel are skipped.
+# [[meta.pixels]]
+# tenant_id = "acme"
+# pixel_id = "YOUR_PIXEL_ID"
+# access_token_env = "META_TOKEN_ACME"   # name of the variable in .env that holds this pixel's token
+# test_event_code = "TEST12345"          # from Events Manager → Test Events; keeps test traffic out of live data

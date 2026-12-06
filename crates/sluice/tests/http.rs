@@ -27,6 +27,7 @@ fn new_state(capacity: usize) -> (Arc<AppState>, mpsc::Receiver<Batch>) {
         api_key_hash: hash_api_key(KEY),
         dedup: Dedup::new(Duration::from_secs(600)),
         tx,
+        meta_pixels: None,
     });
     (state, rx)
 }

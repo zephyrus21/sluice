@@ -228,6 +228,8 @@ Configuration (a TOML file):
 
 `send()` handles a `Permanent` rejection by **bisecting**: split the chunk in half and resend each half, over and over, until the single bad event is found. That event goes to the **DLQ** and the rest get delivered. The DLQ is another `Wal` at `data/dlq/meta`, and `dlq-replay` re-sends it later.
 
+**Runtime pixels** (`admin.rs`): the sink's pixels live in a `Pixels = Arc<RwLock<HashMap<..>>>` shared with the HTTP router. `PUT/GET/DELETE /admin/meta/pixels` change it behind the API key, and `write()` takes a snapshot at the start of each batch, so the lock is never held across an `.await` and a change applies from the next batch. It is in memory only, so tokens never reach disk. `RwLock` (many readers, one writer) fits because reads happen every batch and writes almost never.
+
 `Arc<Mutex<Wal>>` for the DLQ: the DLQ `Wal` is written from `spawn_blocking`, so it has to be shared and locked (unlike the main WAL, which one thread owns). If a DLQ write fails, the process aborts, by the same fsyncgate rule.
 
 Pattern matching:

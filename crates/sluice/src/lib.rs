@@ -1,3 +1,4 @@
+mod admin;
 pub mod clickhouse;
 pub mod consumer;
 pub mod inspect;
@@ -15,7 +16,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use prost::Message;
 use serde::Serialize;
@@ -38,6 +39,8 @@ pub struct AppState {
     pub api_key_hash: [u8; 32],
     pub dedup: Dedup,
     pub tx: mpsc::Sender<Batch>,
+    /// Live Meta pixels for the admin API; None when the Meta destination is off.
+    pub meta_pixels: Option<meta::Pixels>,
 }
 
 pub fn hash_api_key(key: &str) -> [u8; 32] {
@@ -48,6 +51,11 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/events", post(ingest))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/admin/meta/pixels", get(admin::list))
+        .route(
+            "/admin/meta/pixels/{tenant}",
+            put(admin::put).delete(admin::delete),
+        )
         .with_state(state)
 }
 

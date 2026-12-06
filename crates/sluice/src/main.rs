@@ -266,10 +266,12 @@ async fn serve(cfg: Serve) -> anyhow::Result<()> {
         ));
         committed.push(committed_rx);
     }
+    let mut meta_pixels = None;
     if let Some(path) = &cfg.destinations {
         let meta_cfg = meta::load(path)?;
         let dlq = Wal::open(sluice_wal::Config::new(dlq_dir(&cfg.data_dir)))?;
         let sink = MetaSink::new(meta_cfg, Arc::new(Mutex::new(dlq)), Tuning::default())?;
+        meta_pixels = Some(sink.pixels());
         let (committed_tx, committed_rx) = watch::channel(0);
         let consumer_cfg = ConsumerConfig {
             name: "meta".into(),
@@ -296,6 +298,7 @@ async fn serve(cfg: Serve) -> anyhow::Result<()> {
         api_key_hash: hash_api_key(&cfg.api_key),
         dedup,
         tx,
+        meta_pixels,
     });
 
     let listener = TcpListener::bind(cfg.listen).await?;

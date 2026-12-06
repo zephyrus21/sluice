@@ -1,8 +1,0 @@
-# Meta destination for `make run`: sluice runs natively, the fake Meta server in Docker on :8999.
-[meta]
-base_url = "http://localhost:8999"
-
-[[meta.pixels]]
-tenant_id = "acme"
-pixel_id = "1234567890"
-access_token_env = "META_TOKEN_ACME"

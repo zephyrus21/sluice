@@ -49,6 +49,7 @@ fn ingest_counters_render() {
                     api_key_hash: hash_api_key("k"),
                     dedup: Dedup::new(Duration::from_secs(600)),
                     tx,
+                    meta_pixels: None,
                 });
                 let req = Request::builder()
                     .method("POST")

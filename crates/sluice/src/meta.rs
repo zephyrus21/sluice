@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -74,6 +74,9 @@ impl Default for Tuning {
 struct ConfigFile {
     meta: MetaConfig,
 }
+
+/// Pixels by tenant, shared by the Meta sink and the admin API so they can change while running.
+pub type Pixels = Arc<RwLock<HashMap<String, PixelConfig>>>;
 
 pub fn load(path: &Path) -> anyhow::Result<MetaConfig> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -299,7 +302,7 @@ pub struct MetaSink {
     client: reqwest::Client,
     base_url: String,
     api_version: String,
-    pixels: HashMap<String, PixelConfig>,
+    pixels: Pixels,
     limiter: DefaultDirectRateLimiter,
     breaker: Breaker,
     backoff: ExponentialBuilder,
@@ -368,11 +371,12 @@ impl MetaSink {
             client: reqwest::Client::builder().timeout(TIMEOUT).build()?,
             base_url: cfg.base_url,
             api_version: cfg.api_version,
-            pixels: cfg
-                .pixels
-                .into_iter()
-                .map(|p| (p.tenant_id.clone(), p))
-                .collect(),
+            pixels: Arc::new(RwLock::new(
+                cfg.pixels
+                    .into_iter()
+                    .map(|p| (p.tenant_id.clone(), p))
+                    .collect(),
+            )),
             limiter: RateLimiter::direct(Quota::per_second(burst)),
             breaker: Breaker::new(tuning.open_for),
             backoff: ExponentialBuilder::default()
@@ -384,6 +388,11 @@ impl MetaSink {
             warned: HashSet::new(),
             resolved: (None, HashSet::new()),
         })
+    }
+
+    /// Handle to the live pixel registry, for the admin API.
+    pub fn pixels(&self) -> Pixels {
+        Arc::clone(&self.pixels)
     }
 
     /// Sends one tenant's chunk. A permanent rejection bisects; a single rejected event is dead-lettered.
@@ -482,6 +491,12 @@ impl Sink for MetaSink {
         if self.resolved.0 != first {
             self.resolved = (first, HashSet::new());
         }
+        // Snapshot, so the lock is never held across a request and admin changes apply from the next batch.
+        let pixels = self
+            .pixels
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut by_tenant: BTreeMap<&str, Vec<Delivery>> = BTreeMap::new();
         for d in batch {
             let tenant = d.event.tenant_id.as_str();
@@ -489,7 +504,7 @@ impl Sink for MetaSink {
             if !d.event.consent_marketing {
                 continue;
             }
-            if !self.pixels.contains_key(tenant) {
+            if !pixels.contains_key(tenant) {
                 if self.warned.insert(tenant.to_owned()) {
                     tracing::warn!(
                         tenant,
@@ -501,13 +516,13 @@ impl Sink for MetaSink {
             by_tenant.entry(tenant).or_default().push(d.clone());
         }
         for (tenant, events) in by_tenant {
-            let pixel = self.pixels[tenant].clone();
+            let pixel = &pixels[tenant];
             for chunk in events.chunks(MAX_REQUEST_EVENTS) {
                 let id = chunk[0].offset;
                 if self.resolved.1.contains(&id) {
                     continue;
                 }
-                self.send(&pixel, chunk).await?;
+                self.send(pixel, chunk).await?;
                 self.resolved.1.insert(id);
             }
         }

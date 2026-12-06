@@ -4,10 +4,15 @@
 # Local runtime data: WAL, DLQ, consumer offsets (make run)
 /data/
 
+# Your Meta pixels (copied from dev/destinations.example.toml)
+/dev/destinations.toml
+
 # Secrets (real Meta tokens etc.)
 .env
 .env.*
+!.env.example
 
 # Tool and OS clutter
 /.gstack/
 .DS_Store
+.gstack/

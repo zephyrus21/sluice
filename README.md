@@ -103,14 +103,24 @@ make ui          # Grafana dashboard and a browser playground
 | Prometheus metrics | http://localhost:9090/metrics |
 | ClickHouse SQL console | http://localhost:8123/play (user `dev`, password `dev`) |
 
-The local stack includes a fake Meta API that accepts events unless their ID starts with `bad`, so you can watch bisection and dead-lettering without a Meta account.
+### Connecting Meta (optional)
+
+**Quickest:** open the playground (http://localhost:8088), fill in **Meta pixels** (tenant, pixel ID, access token, test event code) and save. It applies from the next batch, without a restart. Pixels added this way are held in memory only, so the token never touches disk and they are gone after a restart.
+
+**Persistent:** the first `make up` or `make run` creates `dev/destinations.toml` from the example. Without pixels, events go to ClickHouse only.
+
+1. Add one `[[meta.pixels]]` entry per tenant in `dev/destinations.toml`. Set `test_event_code` (Events Manager → Test Events) so test traffic stays out of your live data.
+2. Copy `.env.example` to `.env` and set each token, named as in `access_token_env`.
+3. Restart Sluice. Events for those tenants appear in Events Manager within seconds; rejected events land in the DLQ (`make dump LOG=dlq`).
+
+Both files are gitignored.
 
 ### Sluice natively, dependencies in Docker
 
 The fastest edit-and-run loop:
 
 ```bash
-make run         # starts ClickHouse + fake Meta in Docker, then `cargo run` for Sluice
+make run         # starts ClickHouse in Docker, then `cargo run` for Sluice
 make send        # in another terminal: post a sample batch
 make inspect     # see what's in the WAL, DLQ and consumer offsets
 ```
@@ -232,6 +242,15 @@ sluice reset-offset --consumer meta --to 123456           # or any offset on dis
 sluice dlq-replay --destinations destinations.toml        # re-send dead letters (server stopped)
 ```
 
+**Runtime Meta pixels** (same bearer API key as ingest; requires `--destinations`; in memory only):
+
+```bash
+curl -X PUT  localhost:8080/admin/meta/pixels/acme -H 'Authorization: Bearer dev' \
+     -d '{"pixel_id":"1234567890","access_token":"…","test_event_code":"TEST12345"}'
+curl         localhost:8080/admin/meta/pixels      -H 'Authorization: Bearer dev'   # never returns tokens
+curl -X DELETE localhost:8080/admin/meta/pixels/acme -H 'Authorization: Bearer dev'
+```
+
 **Failure behavior at a glance**
 
 | Failure | Outcome |
@@ -281,7 +300,7 @@ crates/
   sluice-core/    event model, validation, PII hashing, deduplication (no I/O)
   sluice/         HTTP server, WAL writer, consumers, ClickHouse and Meta sinks, CLI
 bench/            k6 load test and benchmark compose file
-dev/              local stack: fake Meta API, Grafana, Prometheus, playground
+dev/              local stack: Grafana, Prometheus, playground, example Meta config
 docs/             architecture walkthrough, research notes, benchmarks, milestone plans
 ```
 
@@ -289,7 +308,7 @@ docs/             architecture walkthrough, research notes, benchmarks, mileston
 
 - **Single node.** The WAL lives on one disk. Losing that disk loses events that were acknowledged but not yet delivered. Run on replicated block storage, or shard by tenant across instances. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#8-why-one-node).
 - **Meta head-of-line blocking.** A misconfigured tenant (for example an expired token) stalls Meta delivery for every tenant until fixed.
-- **Static API key.** One shared key; no per-tenant credentials yet.
+- **Static API key.** One shared key, used for both ingest and the admin API; no per-tenant credentials yet.
 - **Destinations.** ClickHouse and Meta only.
 
 ## Documentation

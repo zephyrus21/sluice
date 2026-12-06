@@ -472,3 +472,37 @@ access_token_env = "TOK"
         .count();
     assert_eq!(healthy, 1);
 }
+
+#[tokio::test]
+async fn pixel_added_at_runtime_is_used_for_the_next_batch() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v26.0/456/events"))
+        .and(header("authorization", "Bearer tok-NEW"))
+        .respond_with(accepted())
+        .mount(&server)
+        .await;
+    let mut h = harness(&server, tuning());
+
+    // No pixel for "newco" yet: skipped, nothing sent.
+    h.sink
+        .write(&batch(vec![ev("newco", "a", true)]))
+        .await
+        .unwrap();
+    assert!(sent_ids(&server).await.is_empty());
+
+    h.sink.pixels().write().unwrap().insert(
+        "newco".into(),
+        sluice::meta::PixelConfig {
+            tenant_id: "newco".into(),
+            pixel_id: "456".into(),
+            access_token_env: String::new(),
+            test_event_code: None,
+            access_token: "tok-NEW".into(),
+        },
+    );
+    let mut next = batch(vec![ev("newco", "b", true)]);
+    next[0].offset = 1;
+    h.sink.write(&next).await.unwrap();
+    assert_eq!(sent_ids(&server).await, ["b"]);
+}
