@@ -1,0 +1,42 @@
+[package]
+name = "sluice"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sluice-core = { path = "../sluice-core" }
+sluice-wal = { path = "../sluice-wal" }
+prost.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+crc32c.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-opentelemetry.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+clickhouse.workspace = true
+backon.workspace = true
+governor.workspace = true
+toml.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true
+tempfile.workspace = true
+tower.workspace = true
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+serde_json.workspace = true
+testcontainers.workspace = true
+testcontainers-modules.workspace = true

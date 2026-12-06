@@ -1,0 +1,37 @@
+# cargo deny check — advisories, licenses, banned crates.
+[graph]
+all-features = false
+
+[advisories]
+# Vulnerabilities always fail. Unmaintained crates fail only for our direct dependencies.
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+# Only licenses that actually appear in the dependency tree (checked with `cargo deny list`).
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "BSL-1.0",              # Boost license, permissive
+  "CDLA-Permissive-2.0",  # webpki root certificate data
+]
+confidence-threshold = 0.9
+# Our own crates are private (publish = false) and need no license.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+deny = [
+  { name = "bincode", reason = "3.x is a tombstone; 1.x is unmaintained (RUSTSEC-2025-0141)" },
+  { name = "sled", reason = "stable line unmaintained since 2021" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

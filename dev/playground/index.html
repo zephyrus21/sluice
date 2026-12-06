@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sluice playground</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #1d2330; }
+  header { background: #1d2330; color: #fff; padding: 12px 24px; display: flex; gap: 24px; align-items: center; }
+  header h1 { font-size: 18px; margin: 0; }
+  header a { color: #9ecbff; }
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; padding: 20px 24px; }
+  section { background: #fff; border-radius: 8px; padding: 16px; box-shadow: 0 1px 3px #0001; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  label { margin-right: 12px; }
+  input { padding: 4px 6px; width: 120px; }
+  textarea { width: 100%; height: 380px; font: 12px ui-monospace, monospace; box-sizing: border-box; }
+  button { padding: 6px 10px; margin: 0 6px 6px 0; border: 1px solid #c8ccd4; border-radius: 6px; background: #fff; cursor: pointer; }
+  button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .hint { color: #5b6475; font-size: 12px; margin: 4px 0 10px; }
+  #log { font: 12px ui-monospace, monospace; max-height: 560px; overflow: auto; }
+  .entry { border-bottom: 1px solid #eee; padding: 6px 0; white-space: pre-wrap; word-break: break-all; }
+  .ok { color: #15803d; } .warn { color: #b45309; } .err { color: #b91c1c; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Sluice playground</h1>
+  <a href="http://localhost:3000/d/sluice" target="_blank">Grafana dashboard</a>
+  <a href="http://localhost:8123/play" target="_blank">ClickHouse SQL</a>
+  <a href="http://localhost:9090/metrics" target="_blank">Raw metrics</a>
+</header>
+<main>
+  <section>
+    <h2>Request</h2>
+    <label>API key <input id="key" value="dev"></label>
+    <label>Tenant <input id="tenant" value="acme"></label>
+    <p class="hint">Tenant <b>acme</b> also goes to the fake Meta server; other tenants go to ClickHouse only.</p>
+    <div>
+      <button data-preset="purchase">Purchase</button>
+      <button data-preset="page_view">Page view</button>
+      <button data-preset="bad">Bad event (Meta rejects → DLQ)</button>
+      <button data-preset="no_consent">No marketing consent (skips Meta)</button>
+      <button data-preset="invalid">Invalid (purchase without value)</button>
+    </div>
+    <p class="hint">Click a preset for fresh event ids. Sending the same body twice shows dedup: the events come back as duplicates.</p>
+    <textarea id="body" spellcheck="false"></textarea>
+    <div style="margin-top: 8px">
+      <button class="primary" id="send">Send</button>
+      <button id="burst" title="50 requests × 100 events, to make the charts move">Burst: 5,000 events</button>
+    </div>
+  </section>
+  <section>
+    <h2>Responses</h2>
+    <div id="log"></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let seq = 0;
+
+function event(name, extra = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    event_id: `${extra.idPrefix || name}-${Date.now()}-${seq++}`,
+    event_name: name,
+    event_time: now,
+    source_url: "https://shop.example/p/1",
+    consent: { marketing: extra.marketing ?? true, analytics: true },
+    user: { email: "Jane.Doe@Example.com", phone: "+1 650 555 1212", client_ip: "203.0.113.7", user_agent: navigator.userAgent },
+    ...(extra.custom !== undefined ? { custom: extra.custom } : {}),
+  };
+}
+
+const presets = {
+  purchase: () => [event("purchase", { custom: { value: 49.99, currency: "usd", order_id: "A-1001" } })],
+  page_view: () => [event("page_view")],
+  bad: () => [event("page_view", { idPrefix: "good" }), event("page_view", { idPrefix: "bad" }), event("page_view", { idPrefix: "good" })],
+  no_consent: () => [event("add_to_cart", { marketing: false, custom: { value: 10, currency: "EUR" } })],
+  invalid: () => [event("purchase", { custom: { currency: "usd" } })],
+};
+
+function load(name) {
+  $("body").value = JSON.stringify({ tenant_id: $("tenant").value, events: presets[name]() }, null, 2);
+}
+
+async function post(body) {
+  const started = performance.now();
+  const res = await fetch("/v1/events", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${$("key").value}` },
+    body,
+  });
+  return { status: res.status, ms: performance.now() - started, text: await res.text() };
+}
+
+function log(line, cls) {
+  const div = document.createElement("div");
+  div.className = `entry ${cls}`;
+  div.textContent = `${new Date().toLocaleTimeString()}  ${line}`;
+  $("log").prepend(div);
+}
+
+async function send() {
+  try {
+    const r = await post($("body").value);
+    const cls = r.status === 200 ? (r.text.includes('"rejected":[]') ? "ok" : "warn") : "err";
+    log(`HTTP ${r.status} in ${r.ms.toFixed(1)} ms\n${r.text}`, cls);
+  } catch (e) {
+    log(`request failed: ${e} (is sluice running on :8080?)`, "err");
+  }
+}
+
+async function burst() {
+  const started = performance.now();
+  const results = await Promise.all(Array.from({ length: 50 }, () =>
+    post(JSON.stringify({ tenant_id: $("tenant").value, events: Array.from({ length: 100 }, () => event("page_view")) }))
+      .catch(() => ({ status: 0 }))));
+  const ok = results.filter((r) => r.status === 200).length;
+  log(`burst: ${ok}/50 requests OK (${ok * 100} events) in ${(performance.now() - started).toFixed(0)} ms`, ok === 50 ? "ok" : "err");
+}
+
+document.querySelectorAll("[data-preset]").forEach((b) => (b.onclick = () => load(b.dataset.preset)));
+$("send").onclick = send;
+$("burst").onclick = burst;
+load("purchase");
+</script>
+</body>
+</html>

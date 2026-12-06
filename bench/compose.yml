@@ -1,0 +1,51 @@
+# Load test on Linux: `docker compose -f bench/compose.yml up sluice` in one shell,
+# then `docker compose -f bench/compose.yml --profile bench run --rm k6` (RATE=2000 by default).
+services:
+  sluice:
+    build:
+      context: ..
+    environment:
+      SLUICE_API_KEY: bench
+      SLUICE_DATA_DIR: /data
+      SLUICE_CLICKHOUSE_URL: http://clickhouse:8123
+      SLUICE_CLICKHOUSE_USER: bench
+      SLUICE_CLICKHOUSE_PASSWORD: bench
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    volumes:
+      # Named volume: lives on the VM's ext4, not a macOS bind mount.
+      - sluice-data:/data
+    ports:
+      - "8080:8080"
+      - "9090:9090"
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.11.11.13
+    environment:
+      CLICKHOUSE_USER: bench
+      CLICKHOUSE_PASSWORD: bench
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "bench", "--password", "bench", "--query", "SELECT 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+
+  k6:
+    image: grafana/k6
+    profiles: ["bench"]
+    depends_on:
+      - sluice
+    volumes:
+      - ./:/bench:ro
+    environment:
+      URL: http://sluice:8080/v1/events
+      API_KEY: bench
+      RATE: ${RATE:-2000}
+    command: run /bench/k6-ingest.js
+
+volumes:
+  sluice-data:
+  clickhouse-data:

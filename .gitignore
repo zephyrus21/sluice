@@ -1,0 +1,13 @@
+# Build output
+/target/
+
+# Local runtime data: WAL, DLQ, consumer offsets (make run)
+/data/
+
+# Secrets (real Meta tokens etc.)
+.env
+.env.*
+
+# Tool and OS clutter
+/.gstack/
+.DS_Store

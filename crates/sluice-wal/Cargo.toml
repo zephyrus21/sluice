@@ -1,0 +1,13 @@
+[package]
+name = "sluice-wal"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+crc32c.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.90"
+
+[workspace.dependencies]
+# runtime / http
+tokio        = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "signal", "time", "net"] }
+axum         = "0.8.9"
+tower        = { version = "0.5.3", features = ["util"] }
+http-body-util = "0.1"
+
+# serialization
+serde        = { version = "1.0.229", features = ["derive"] }
+prost        = "0.14.6"
+serde_json   = "1.0.154"
+
+# hashing
+sha2         = "0.11.3"
+hex          = "0.4.3"
+xxhash-rust  = { version = "0.8.21", features = ["xxh3"] }
+
+# errors / cli / observability
+thiserror    = "2.0.21"
+anyhow       = "1.0.105"
+clap         = { version = "4.6.10", features = ["derive", "env"] }
+tracing      = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+metrics      = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = ["http-listener"] }
+opentelemetry = "0.33.1"
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+tracing-opentelemetry = "0.34.0"
+
+# wal
+crc32c       = "0.6.9"
+
+# clickhouse sink
+clickhouse   = { version = "0.15.3", features = ["lz4"] }
+
+# meta sink
+backon       = "1.7.0"
+governor     = "0.10.4"
+toml         = "1.2.3"
+reqwest      = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+
+# dev
+criterion    = "0.8.2"
+proptest     = "1.12.0"
+tempfile     = "3"
+testcontainers = "0.27.3"
+testcontainers-modules = { version = "0.15.0", features = ["clickhouse"] }
+wiremock     = "0.6.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

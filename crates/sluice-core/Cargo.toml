@@ -1,0 +1,22 @@
+[package]
+name = "sluice-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+xxhash-rust.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "normalize"
+harness = false

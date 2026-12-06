@@ -1,0 +1,8 @@
+# Meta destination for local runs, pointed at the fake Meta server in compose.yml.
+[meta]
+base_url = "http://fake-meta:8999"
+
+[[meta.pixels]]
+tenant_id = "acme"
+pixel_id = "1234567890"
+access_token_env = "META_TOKEN_ACME"
