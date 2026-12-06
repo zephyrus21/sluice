@@ -71,7 +71,7 @@ fn ingest_counters_render() {
         "{text}"
     );
     assert!(
-        text.contains(r#"sluice_ingest_events_total{outcome="accepted"} 1"#),
+        text.contains(r#"sluice_ingest_events_total{outcome="accepted",source="http"} 1"#),
         "{text}"
     );
     assert!(

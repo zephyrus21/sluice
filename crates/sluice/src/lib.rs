@@ -2,6 +2,7 @@ mod admin;
 pub mod clickhouse;
 pub mod consumer;
 pub mod inspect;
+pub mod kafka;
 pub mod meta;
 pub mod writer;
 
@@ -49,7 +50,7 @@ pub fn hash_api_key(key: &str) -> [u8; 32] {
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/v1/events", post(ingest))
+        .route("/v1/events", post(http_ingest))
         .route("/healthz", get(|| async { "ok" }))
         .route("/admin/meta/pixels", get(admin::list))
         .route(
@@ -60,20 +61,32 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 #[derive(Serialize)]
-struct IngestResponse {
-    accepted: usize,
-    duplicates: usize,
-    rejected: Vec<Rejection>,
+pub struct IngestResponse {
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub rejected: Vec<Rejection>,
 }
 
 #[derive(Serialize)]
-struct Rejection {
-    index: usize,
-    error: String,
+pub struct Rejection {
+    pub index: usize,
+    pub error: String,
 }
 
-#[tracing::instrument(skip_all, fields(tenant, events))]
-async fn ingest(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+pub enum IngestError {
+    BadRequest(String),
+    /// An event id is in flight from another request; the caller retries once that batch is acked.
+    Pending,
+    QueueFull,
+    NotAcked,
+}
+
+#[tracing::instrument(name = "ingest", skip_all, fields(tenant, events))]
+async fn http_ingest(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let started = Instant::now();
     let response = ingest_batch(state, &headers, body).await;
     metrics::counter!("sluice_ingest_requests_total", "status" => response.status().as_u16().to_string())
@@ -92,12 +105,42 @@ async fn ingest_batch(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) ->
         Ok(b) => b,
         Err(e) => return (StatusCode::BAD_REQUEST, format!("invalid body: {e}")).into_response(),
     };
+    match ingest(&state, batch, "http").await {
+        Ok(response) => Json(response).into_response(),
+        Err(IngestError::BadRequest(m)) => (StatusCode::BAD_REQUEST, m).into_response(),
+        Err(IngestError::Pending) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            "event pending from an in-flight request",
+        )
+            .into_response(),
+        Err(IngestError::QueueFull) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            "queue full",
+        )
+            .into_response(),
+        Err(IngestError::NotAcked) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "batch not acknowledged").into_response()
+        }
+    }
+}
+
+/// Validate, dedup and enqueue one batch, and wait until the WAL has acked it. `source` labels the metrics.
+pub async fn ingest(
+    state: &Arc<AppState>,
+    batch: IngestBatch,
+    source: &'static str,
+) -> Result<IngestResponse, IngestError> {
     if let Err(e) = validate_tenant(&batch.tenant_id) {
-        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        return Err(IngestError::BadRequest(e.to_string()));
     }
     if !(1..=MAX_BATCH_EVENTS).contains(&batch.events.len()) {
-        return (StatusCode::BAD_REQUEST, "events must hold 1 to 1000 items").into_response();
+        return Err(IngestError::BadRequest(
+            "events must hold 1 to 1000 items".to_string(),
+        ));
     }
+    // Span fields are recorded only for a batch that passed validation. Kafka's span has no such fields, so this is a no-op there.
     let span = tracing::Span::current();
     span.record("tenant", batch.tenant_id.as_str());
     span.record("events", batch.events.len());
@@ -137,13 +180,8 @@ async fn ingest_batch(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) ->
     }
     if pending {
         // Enqueue nothing: the client retries the whole request once the in-flight batch is acked.
-        forget(&state, &keys);
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::RETRY_AFTER, "1")],
-            "event pending from an in-flight request",
-        )
-            .into_response();
+        forget(state, &keys);
+        return Err(IngestError::Pending);
     }
 
     let accepted = events.len();
@@ -153,17 +191,12 @@ async fn ingest_batch(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) ->
         metrics::gauge!("sluice_queue_depth")
             .set((state.tx.max_capacity() - state.tx.capacity()) as f64);
         if sent.is_err() {
-            forget(&state, &keys);
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(header::RETRY_AFTER, "1")],
-                "queue full",
-            )
-                .into_response();
+            forget(state, &keys);
+            return Err(IngestError::QueueFull);
         }
         // Commit (or forget) in a spawned task: if the client disconnects, axum drops this handler at the
         // await below, but the batch is already queued and will be written, so its keys must still commit.
-        let st = Arc::clone(&state);
+        let st = Arc::clone(state);
         let acked = tokio::spawn(async move {
             let ok = ack_rx.await.is_ok();
             for &key in &keys {
@@ -176,22 +209,21 @@ async fn ingest_batch(state: Arc<AppState>, headers: &HeaderMap, body: Bytes) ->
             ok
         });
         if !matches!(acked.await, Ok(true)) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "batch not acknowledged").into_response();
+            return Err(IngestError::NotAcked);
         }
     }
 
-    metrics::counter!("sluice_ingest_events_total", "outcome" => "accepted")
+    metrics::counter!("sluice_ingest_events_total", "outcome" => "accepted", "source" => source)
         .increment(accepted as u64);
-    metrics::counter!("sluice_ingest_events_total", "outcome" => "duplicate")
+    metrics::counter!("sluice_ingest_events_total", "outcome" => "duplicate", "source" => source)
         .increment(duplicates as u64);
-    metrics::counter!("sluice_ingest_events_total", "outcome" => "rejected")
+    metrics::counter!("sluice_ingest_events_total", "outcome" => "rejected", "source" => source)
         .increment(rejected.len() as u64);
-    Json(IngestResponse {
+    Ok(IngestResponse {
         accepted,
         duplicates,
         rejected,
     })
-    .into_response()
 }
 
 fn authorized(headers: &HeaderMap, expected: &[u8; 32]) -> bool {

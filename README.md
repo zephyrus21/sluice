@@ -1,6 +1,6 @@
 # Sluice
 
-**A durable, high-throughput event ingestion engine in Rust.** Sluice accepts e-commerce events over HTTP, writes them to a crash-safe write-ahead log before acknowledging, and fans them out to ClickHouse and the Meta Conversions API with batching, retries, rate limiting, a circuit breaker and a dead-letter queue.
+**A durable, high-throughput event ingestion engine in Rust.** Sluice accepts e-commerce events over HTTP (or from an optional Kafka topic), writes them to a crash-safe write-ahead log before acknowledging, and fans them out to ClickHouse and the Meta Conversions API with batching, retries, rate limiting, a circuit breaker and a dead-letter queue.
 
 ![Rust](https://img.shields.io/badge/rust-1.100-orange?logo=rust)
 ![Edition](https://img.shields.io/badge/edition-2024-blue)
@@ -70,6 +70,9 @@ flowchart LR
     C[Clients] -->|POST /v1/events| H[HTTP handler<br/>auth · validate · hash · dedup]
     H -->|bounded queue| W[WAL writer thread<br/>group commit + fsync]
     W -->|ack| H
+    KT[(Kafka topic<br/>sluice-events)] -->|one message at a time| KC[Kafka consumer<br/>validate · hash · dedup · store offset after ack]
+    KC -->|bounded queue| W
+    W -->|ack| KC
     W --> L[(Segmented WAL<br/>data/wal)]
     L --> CH[ClickHouse consumer]
     L --> M[Meta consumer]
@@ -78,7 +81,7 @@ flowchart LR
     M -->|rejected events| DLQ[(DLQ<br/>data/dlq/meta)]
 ```
 
-1. The handler authenticates, validates, hashes PII and checks dedup, then queues the batch.
+1. The handler authenticates, validates, hashes PII and checks dedup, then queues the batch. The optional Kafka consumer does the same work for each message, without the API key check, and stores its offset only after the ack.
 2. A dedicated writer thread drains the queue, appends every waiting batch in one write, fsyncs once, and acknowledges them all.
 3. Each consumer tracks its own offset, reads new records in batches, delivers them, and only then commits its offset.
 
@@ -102,6 +105,8 @@ make ui          # Grafana dashboard and a browser playground
 | Grafana dashboard | http://localhost:3000/d/sluice |
 | Prometheus metrics | http://localhost:9090/metrics |
 | ClickHouse SQL console | http://localhost:8123/play (user `dev`, password `dev`) |
+| Kafka broker (Redpanda, topic `sluice-events`) | `localhost:19092` |
+| Redpanda HTTP proxy (used by `make produce` and the playground's Kafka mode) | http://localhost:8082 |
 
 ### Connecting Meta (optional)
 
@@ -120,7 +125,7 @@ Both files are gitignored.
 The fastest edit-and-run loop:
 
 ```bash
-make run         # starts ClickHouse in Docker, then `cargo run` for Sluice
+make run         # starts ClickHouse and Redpanda in Docker, then `cargo run` for Sluice
 make send        # in another terminal: post a sample batch
 make inspect     # see what's in the WAL, DLQ and consumer offsets
 ```
@@ -174,6 +179,19 @@ curl -s localhost:8080/v1/events \
 | `503` | Queue full, or an event from this batch is still being written by another request. Retry after the `Retry-After` header. |
 | `500` | The batch was not acknowledged. Safe to retry: dedup drops anything that was written. |
 
+### Kafka
+
+Enabled by `--kafka-brokers`. Sluice consumes `--kafka-topic` (default `sluice-events`) in consumer group `--kafka-group` (default `sluice`). HTTP keeps working alongside it.
+
+- **Message value:** the same JSON body as `POST /v1/events`, for example `{"tenant_id": "acme", "events": [...]}`. Same limits, validation, normalization and dedup. **Message key:** the tenant ID, so one tenant's batches stay in order on one partition.
+- **Delivery is at-least-once.** An offset is stored only after the WAL has synced the batch. A redelivery after a crash is absorbed by the `event_id` dedup.
+- **Backpressure:** when the queue is full or an event is still pending, Sluice backs off (100 ms, doubling, capped at 2 s) and retries the same message. It does not skip it, and it stops reading from Kafka while it waits.
+- **Rejected messages** (invalid JSON, bad tenant, batch size out of range) are logged with their topic, partition and offset, counted in `sluice_kafka_messages_total{outcome="skipped"}`, and skipped. Sluice has no dead-letter topic for them: the message stays in Kafka until retention removes it. Individual events rejected inside a valid batch are logged once per message (count and first error) and counted in `sluice_ingest_events_total{outcome="rejected",source="kafka"}`; nothing is returned to the producer.
+- **No authentication on this path.** Anyone who can publish to the topic can write events for any tenant. Restrict publishing with broker ACLs.
+- Messages are handled one at a time, so throughput is limited to roughly one message per WAL sync. Send batches of up to 1,000 events rather than single events.
+
+Publish a sample batch to the local Redpanda with `make produce`, or pick **Kafka** in the playground's *Send via* toggle.
+
 ## Destinations
 
 ### ClickHouse
@@ -224,6 +242,9 @@ Every flag of `sluice serve` can also be set by environment variable.
 | `--clickhouse-user` | `SLUICE_CLICKHOUSE_USER` | `default` | |
 | `--clickhouse-password` | `SLUICE_CLICKHOUSE_PASSWORD` | *(empty)* | |
 | `--destinations` | `SLUICE_DESTINATIONS` | *(off)* | TOML file with the `[meta]` section; enables the Meta consumer |
+| `--kafka-brokers` | `SLUICE_KAFKA_BROKERS` | *(off)* | Kafka bootstrap servers; enables the Kafka consumer |
+| `--kafka-topic` | `SLUICE_KAFKA_TOPIC` | `sluice-events` | Topic the Kafka consumer reads |
+| `--kafka-group` | `SLUICE_KAFKA_GROUP` | `sluice` | Kafka consumer group |
 | `--metrics-listen` | `SLUICE_METRICS_LISTEN` | `0.0.0.0:9090` | Prometheus endpoint |
 | `--trace-sample-ratio` | `SLUICE_TRACE_SAMPLE_RATIO` | `0.01` | Used only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set |
 | `--shutdown-timeout-secs` | `SLUICE_SHUTDOWN_TIMEOUT_SECS` | `25` | Deadline for draining on `SIGTERM`; keep below your orchestrator's grace period |
@@ -240,6 +261,10 @@ sluice inspect --log dlq | jq .event.event_id     # what Meta rejected
 sluice reset-offset --consumer clickhouse --to earliest   # replay everything (server stopped)
 sluice reset-offset --consumer meta --to 123456           # or any offset on disk
 sluice dlq-replay --destinations destinations.toml        # re-send dead letters (server stopped)
+```
+
+```bash
+make produce     # publish a sample batch for tenant acme to the local Redpanda (Kafka source)
 ```
 
 **Runtime Meta pixels** (same bearer API key as ingest; requires `--destinations`; in memory only):
@@ -263,7 +288,7 @@ curl -X DELETE localhost:8080/admin/meta/pixels/acme -H 'Authorization: Bearer d
 
 ## Observability
 
-- **Metrics** at `:9090/metrics`: ingest requests, events by outcome and latency; WAL append and fsync latency and group size; queue depth; per-consumer offset, lag, batch time and errors; Meta requests by class, breaker state; DLQ count. A provisioned Grafana dashboard ships in `dev/grafana/`.
+- **Metrics** at `:9090/metrics`: events by source (`http` or `kafka`) and outcome; HTTP request count and latency; Kafka messages by outcome and consumer lag; WAL append and fsync latency and group size; queue depth; per-consumer offset, lag, batch time and errors; Meta requests by class, breaker state; DLQ count. A provisioned Grafana dashboard ships in `dev/grafana/`.
 - **Logs**: JSON on stdout.
 - **Traces**: set `OTEL_EXPORTER_OTLP_ENDPOINT` to export sampled spans over OTLP/HTTP. Spans cover HTTP requests, group commits, consumer batches and Meta requests. Tokens never appear in spans or logs.
 
@@ -298,7 +323,7 @@ Test coverage includes property-based tests for the WAL, a crash test that `SIGK
 crates/
   sluice-wal/     segmented write-ahead log: append, fsync, recovery, reader, retention
   sluice-core/    event model, validation, PII hashing, deduplication (no I/O)
-  sluice/         HTTP server, WAL writer, consumers, ClickHouse and Meta sinks, CLI
+  sluice/         HTTP server, Kafka source, WAL writer, consumers, ClickHouse and Meta sinks, CLI
 bench/            k6 load test and benchmark compose file
 dev/              local stack: Grafana, Prometheus, playground, example Meta config
 docs/             architecture walkthrough, research notes, benchmarks, milestone plans
@@ -309,6 +334,9 @@ docs/             architecture walkthrough, research notes, benchmarks, mileston
 - **Single node.** The WAL lives on one disk. Losing that disk loses events that were acknowledged but not yet delivered. Run on replicated block storage, or shard by tenant across instances. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#8-why-one-node).
 - **Meta head-of-line blocking.** A misconfigured tenant (for example an expired token) stalls Meta delivery for every tenant until fixed.
 - **Static API key.** One shared key, used for both ingest and the admin API; no per-tenant credentials yet.
+- **Kafka path has no auth.** Control who can publish to the topic with broker ACLs.
+- **Kafka is one message at a time.** Throughput is roughly one message per WAL sync; per-partition tasks or pipelining are the next step if producers send small batches at volume.
+- **Single Kafka consumer in the group.** Only one Sluice instance per consumer group has been tested; more than one is untested.
 - **Destinations.** ClickHouse and Meta only.
 
 ## Documentation

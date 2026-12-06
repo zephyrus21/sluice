@@ -4,14 +4,16 @@ A guide to the codebase for someone new to Rust, with Go and Kafka comparisons. 
 
 ## 1. What Sluice does
 
-Sluice is a small, single-node Kafka with its consumers built in, behind an HTTP API.
+Sluice is a small, single-node Kafka with its consumers built in, behind an HTTP API and an optional Kafka topic. Both entry points feed the same WAL.
 
 ```
-POST /v1/events ──► check ──► dedup ──► write to disk (WAL) ──► 200 OK
-                                              │
-                                              ├──► ClickHouse consumer ──► ClickHouse
-                                              └──► Meta consumer ──► Meta Conversions API
-                                                                       └──► DLQ (events Meta rejects)
+POST /v1/events ──► check ──► dedup ──┐
+                                      ├──► write to disk (WAL) ──► 200 OK
+Kafka topic ──► check ──► dedup ──────┘
+                                                 │
+                                                 ├──► ClickHouse consumer ──► ClickHouse
+                                                 └──► Meta consumer ──► Meta Conversions API
+                                                                          └──► DLQ (events Meta rejects)
 ```
 
 The design rests on one rule: **a 200 response means the event has been fsynced to disk.** Everything after that (ClickHouse, Meta) reads from the disk log on its own schedule. A slow or broken destination can't slow down or lose ingest. It just falls behind and catches up later, like a lagging Kafka consumer group.
@@ -47,6 +49,8 @@ The design rests on one rule: **a 200 response means the event has been fsynced 
                       │ store my offset to disk (atomic file)                │
                       └──────────────────────────────────────────────────────┘
 ```
+
+The Kafka source (`kafka.rs`, section 6) runs steps 2 to 5 for each message it receives, but it reads from a topic instead of a request, and it stores its offset only after the ack.
 
 Group commit is the main throughput trick. fsync costs about 1 ms whether you write 1 event or 50,000. So while one fsync is running, new requests pile up in the queue, and the next round writes and fsyncs all of them together. One fsync gets shared by hundreds of requests.
 
@@ -173,6 +177,26 @@ Channel types (all from tokio):
 | `oneshot` | one value, once | writer → "your batch is durable" | a `chan struct{}` you close once |
 | `watch` | holds only the latest value; receivers wake when it changes | writer → consumers: "the WAL now ends at offset N" | an atomic plus a broadcast condition variable |
 
+### `kafka.rs`: the Kafka source (a second entry point)
+
+Enabled by `--kafka-brokers`. It is an ingest source like HTTP: it holds a clone of the shared `AppState` (so a sender to the WAL queue), and it calls the same `ingest()` function. The difference is what it does with the answer.
+
+- `handle(state, payload)` makes one decision per message, and returns an `Action`:
+
+  | Outcome of the message | `Action` | What happens |
+  |---|---|---|
+  | Value is not valid JSON, or `ingest()` says `BadRequest` | `Store` | Warn log (with topic, partition and offset from the span), count `skipped`, store the offset. |
+  | `ingest()` succeeds (some events may be rejected) | `Store` | Log one warn with the rejected count and first error, count `ingested`, store the offset. |
+  | `Pending` or `QueueFull` | `Retry` | Count `retried`, sleep with backoff (100 ms, doubling, capped at 2 s), try the same message again. Offset not stored. |
+  | `NotAcked` (the WAL writer is gone) | `Stop` | The loop ends with an error and stores nothing for that message. |
+
+- **Offset after ack.** `enable.auto.offset.store` is `false`. The loop calls `store_offset_from_message` only after `handle` returns `Store`, which happens only after the WAL has synced the batch. A crash before that point redelivers the message, and dedup absorbs the repeat. `auto.offset.reset` is `earliest`, so a new group starts from the oldest retained message.
+- **One message at a time.** The loop receives a message, handles it to the end, and only then receives the next one. It is simple and safe across rebalances, but the ceiling is about one message per WAL sync. The design estimate is a few hundred messages a second (not measured). Many small messages will hit that ceiling first, and the fix is a task per partition or pipelining. This is marked with a `ponytail:` comment in the code.
+- **Rejected messages have no dead-letter file.** The message stays in Kafka until retention removes it, and the log line gives its partition and offset so it can be found. A dead-letter topic is the upgrade path if retention is not enough. This is also marked with a `ponytail:` comment.
+- **Broker errors don't stop the source.** rdkafka retries connections on its own. A `recv()` error is logged, the loop pauses 1 s, then continues, so a broker that is down at startup does not stop HTTP.
+- **Lag.** rdkafka sends statistics every 2 s. The callback adds up the consumer lag over the topic's partitions and sets the `sluice_kafka_lag` gauge.
+- **Rust point:** `tokio::select!` waits on several futures and runs the branch of whichever finishes first. The loop uses it so that a stop signal interrupts a `recv()`, a backoff sleep or an error pause, without waiting for the sleep to end.
+
 ### `writer.rs`: the group-commit thread
 
 - `spawn_wal_writer` starts a **real OS thread** (`std::thread`), not an async task. File writes and fsync **block**, and blocking inside the async runtime stalls every task scheduled on that worker thread. The rule in Rust async: never block the runtime; use a dedicated thread or `spawn_blocking`.
@@ -256,13 +280,17 @@ Pattern matching:
   5. Spawn the writer thread.
   6. Spawn the ClickHouse and Meta consumers, if configured.
   7. Spawn the retention task.
-  8. Bind HTTP.
+  8. Spawn the Kafka source, if `--kafka-brokers` is set. It gets a clone of `state`.
+  9. Bind HTTP.
 - **Graceful shutdown** (SIGTERM from `docker stop` or Kubernetes, or Ctrl-C):
   1. Start **one deadline** of 25 s, under Kubernetes' default 30 s grace period.
   2. Stop accepting connections and let in-flight requests finish.
-  3. `drop(state)` drops the last `mpsc` sender. The writer's `blocking_recv` returns `None`, the writer does a final fsync and exits, and joining the thread confirms it.
-  4. The writer exiting drops the `watch` sender, so each consumer drains to the final hwm and returns.
-  5. A consumer still running at the deadline is aborted. Its uncommitted batch is redelivered on the next start.
+  3. Stop the Kafka source. The loop finishes or abandons its in-flight message, and it never stores an offset for a message that was not acked. Its `state` clone is dropped before the next step. If it is still running at the deadline, it is aborted, and that message is redelivered on the next start.
+  4. `drop(state)` drops the last `mpsc` sender. The writer's `blocking_recv` returns `None`, the writer does a final fsync and exits, and joining the thread confirms it.
+  5. The writer exiting drops the `watch` sender, so each consumer drains to the final hwm and returns.
+  6. A consumer still running at the deadline is aborted. Its uncommitted batch is redelivered on the next start.
+
+  The Kafka source has to stop before `drop(state)`, because it holds a sender too. If it did not, the writer would never see the channel close.
 
   Shutdown is driven by **dropping things**. A channel closes when every sender is gone. It's like closing a Go channel, but the compiler tracks who holds the senders.
 - `init_tracing` sets up JSON logs, and adds an OTLP trace exporter only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (1% sampling by default).
@@ -274,6 +302,9 @@ Pattern matching:
 | Process crash or `kill -9` | Acked events were already fsynced. On restart the WAL truncates any partial tail, dedup rebuilds, and consumers resume from their stored offsets. Tested in `tests/crash.rs`. |
 | Disk write or fsync error | Abort (fsyncgate), then recover on restart. |
 | Queue full (disk slower than traffic) | 503 + `Retry-After`. Memory stays bounded. |
+| Kafka broker down or unreachable | rdkafka retries, `recv()` errors are logged, HTTP still serves. Lag goes stale and `sluice_kafka_messages_total` stops moving. |
+| Bad Kafka message (not JSON, bad tenant, bad batch size) | Logged with partition and offset, counted as `skipped`, offset stored. The message stays in the topic until retention. |
+| Kafka message while the queue is full | Retried with backoff, same message, offset not stored. Kafka consumption pauses. |
 | ClickHouse down | Its consumer retries every 1 s and lag grows. Ingest is unaffected. |
 | Meta down / 5xx | Retried with backoff, the breaker opens, lag grows, and delivery catches up later. |
 | One bad event | Bisected out to the DLQ. The other events are delivered. |
@@ -310,6 +341,8 @@ Ways forward, cheapest first:
   - `meta.rs`: a `wiremock` fake Meta covering retries, the breaker, bisecting and the DLQ.
   - `clickhouse.rs`: a real ClickHouse via `testcontainers`. Marked `#[ignore]` because it needs Docker.
   - `metrics.rs`: checks that the metrics show up in the Prometheus output.
+  - `kafka_handle.rs`: the per-message decision (`handle`) without a broker: skip, store, retry, stop.
+  - `kafka.rs`: real Apache Kafka via `testcontainers`, also marked `#[ignore]` because it needs Docker. It covers consuming and committing, redelivery after an unacked message, and a stop during backoff that commits nothing.
 - Benchmarks: `sluice-core/benches/normalize.rs` (criterion), and k6 load tests in `bench/`. Results are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## 10. Suggested reading order

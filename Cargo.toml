@@ -53,7 +53,8 @@ criterion    = "0.8.2"
 proptest     = "1.12.0"
 tempfile     = "3"
 testcontainers = "0.27.3"
-testcontainers-modules = { version = "0.15.0", features = ["clickhouse"] }
+testcontainers-modules = { version = "0.15.0", features = ["clickhouse", "kafka"] }
+rdkafka      = { version = "0.40.0", default-features = false, features = ["tokio", "libz-static"] }
 wiremock     = "0.6.5"
 
 [profile.release]

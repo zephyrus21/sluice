@@ -53,7 +53,7 @@
   .sub { color: var(--muted); font-size: 12.5px; }
   .card-b { padding: 16px 20px 20px; }
 
-  .kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
+  .kpis { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 14px; }
   .kpi { padding: 16px 18px; position: relative; overflow: hidden; }
   .kpi .label { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; display: flex; align-items: center; gap: 6px; }
   .kpi .value { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; margin-top: 6px; font-variant-numeric: tabular-nums; transition: color .3s; position: relative; }
@@ -140,7 +140,7 @@
   .toast { padding: 11px 14px; border-radius: 12px; background: var(--panel-solid); border: 1px solid var(--border-strong); box-shadow: var(--shadow); font-weight: 600; font-size: 13px; animation: pop .2s ease-out; max-width: 380px; }
   .toast.ok { border-color: color-mix(in srgb, var(--ok) 50%, transparent); } .toast.err { border-color: color-mix(in srgb, var(--err) 50%, transparent); }
 
-  @media (max-width: 1100px) { .kpis { grid-template-columns: repeat(3, 1fr); } .grid2 { grid-template-columns: 1fr; } }
+  @media (max-width: 1100px) { .kpis { grid-template-columns: repeat(4, 1fr); } .grid2 { grid-template-columns: 1fr; } }
   @media (max-width: 640px) { .kpis { grid-template-columns: repeat(2, 1fr); } header { flex-wrap: wrap; padding: 12px 16px; } main { padding: 16px; } .stats { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
@@ -168,6 +168,7 @@
     <div class="card kpi" id="k-rate"><svg class="spark" viewBox="0 0 100 40" preserveAspectRatio="none"><defs><linearGradient id="sg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="var(--accent)" stop-opacity=".35"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient></defs><path id="spark-fill" fill="url(#sg)"/><path id="spark-line" fill="none" stroke="var(--accent)" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg><div class="label">Ingest rate</div><div class="value">—</div><div class="hint">events / s</div></div>
     <div class="card kpi" id="k-wal"><div class="label">WAL offset</div><div class="value">—</div><div class="hint">records on disk</div></div>
     <div class="card kpi" id="k-queue"><div class="label">Queue depth</div><div class="value">—</div><div class="hint">batches waiting</div></div>
+    <div class="card kpi" id="k-kafka"><div class="label">Kafka lag</div><div class="value">—</div><div class="hint">messages behind</div></div>
     <div class="card kpi" id="k-ch"><div class="label">ClickHouse lag</div><div class="value">—</div><div class="hint">events behind</div></div>
     <div class="card kpi" id="k-meta"><div class="label">Meta lag <span id="breaker"></span></div><div class="value">—</div><div class="hint">events behind</div></div>
     <div class="card kpi" id="k-dlq"><div class="label">Dead letters</div><div class="value">—</div><div class="hint">rejected by Meta</div></div>
@@ -182,6 +183,10 @@
           <label class="field"><span>API key</span>
             <div class="input-wrap"><input id="key" class="input" type="password" value="dev" autocomplete="off"><button class="btn icon ghost eye" data-eye="key" title="Show / hide">👁</button></div>
           </label>
+        </div>
+
+        <div class="bar"><span class="lbl">Send via</span>
+          <div class="tabs" id="via"><button class="active" data-via="api">API</button><button data-via="kafka">Kafka</button></div>
         </div>
 
         <div class="bar"><span class="lbl">Preset</span></div>
@@ -334,10 +339,21 @@ function validate() {
 $("body").oninput = validate;
 $("format").onclick = () => { if (validate()) $("body").value = JSON.stringify(JSON.parse($("body").value), null, 2); };
 
-/* Sending + session stats */
+/* Sending + session stats (not persisted: the mode resets to API on reload) */
+let via = "api";
+document.querySelectorAll("#via button").forEach((b) => b.onclick = () => {
+  via = b.dataset.via;
+  document.querySelectorAll("#via button").forEach((x) => x.classList.toggle("active", x === b));
+});
 async function post(body) {
   const t0 = performance.now();
-  const res = await fetch("/v1/events", { method: "POST", headers: { ...auth(), "Content-Type": "application/json" }, body });
+  const kafka = via === "kafka";
+  if (kafka) { const v = JSON.parse(body); body = JSON.stringify({ records: [{ key: v.tenant_id, value: v }] }); }
+  const res = await fetch(kafka ? "/kafka/topics/sluice-events" : "/v1/events", {
+    method: "POST",
+    headers: kafka ? { "Content-Type": "application/vnd.kafka.json.v2+json" } : { ...auth(), "Content-Type": "application/json" },
+    body,
+  });
   return { status: res.status, ms: performance.now() - t0, text: await res.text() };
 }
 const session = { req: 0, acc: 0, dup: 0, lat: [] };
@@ -368,22 +384,27 @@ let lastBody = null;
 async function send(body, title) {
   if (!validate()) { toast("Fix the JSON first", "err"); return; }
   lastBody = body;
+  const kafka = via === "kafka";
+  const label = kafka ? `${title} → Kafka` : title;
   $("send").disabled = true;
   try {
     const r = await post(body);
     session.req++; session.lat.push(r.ms);
     let j = null; try { j = JSON.parse(r.text); } catch {}
     const chips = [];
-    if (j) {
+    if (kafka) {
+      const o = j?.offsets?.[0];
+      if (r.status === 200 && o) chips.push(el("span", { className: "badge ok" }, `partition ${o.partition} · offset ${o.offset}`));
+    } else if (j) {
       session.acc += j.accepted || 0; session.dup += j.duplicates || 0;
       if (j.accepted) chips.push(el("span", { className: "badge ok" }, `${j.accepted} accepted`));
       if (j.duplicates) chips.push(el("span", { className: "badge" }, `${j.duplicates} duplicate`));
       if (j.rejected?.length) chips.push(el("span", { className: "badge err" }, `${j.rejected.length} rejected`));
     }
     renderStats();
-    addEntry({ title, status: r.status, ms: r.ms, chips, detail: j ? JSON.stringify(j, null, 2) : r.text, issue: r.status !== 200 || j?.rejected?.length > 0 });
+    addEntry({ title: label, status: r.status, ms: r.ms, chips, detail: j ? JSON.stringify(j, null, 2) : r.text, issue: r.status !== 200 || j?.rejected?.length > 0 });
   } catch (e) {
-    addEntry({ title, status: 0, detail: `${e}\nIs sluice running on :8080?`, issue: true });
+    addEntry({ title: label, status: 0, detail: `${e}\nIs sluice running on :8080?`, issue: true });
     toast("Sluice is not reachable", "err");
   } finally {
     $("send").disabled = false;
@@ -397,7 +418,7 @@ document.addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.
 $("burst-toggle").onclick = () => $("burst").classList.toggle("open");
 $("burst-go").onclick = async () => {
   const total = Math.max(1, +$("b-req").value), per = Math.max(1, Math.min(1000, +$("b-ev").value)), par = Math.max(1, +$("b-par").value);
-  const tenant = $("tenant").value.trim(), preset = current;
+  const tenant = $("tenant").value.trim(), preset = current, kafka = via === "kafka";
   $("burst-go").disabled = true;
   let started = 0, done = 0, ok = 0, events = 0, rejected = 0;
   const t0 = performance.now();
@@ -409,9 +430,12 @@ $("burst-go").onclick = async () => {
       done++;
       session.req++; session.lat.push(r.ms);
       if (r.status === 200) {
-        const j = JSON.parse(r.text);
-        ok++; events += j.accepted; rejected += j.rejected.length;
-        session.acc += j.accepted; session.dup += j.duplicates;
+        if (kafka) { ok++; events += per; } // published, not yet accepted: no accepted/rejected counts
+        else {
+          const j = JSON.parse(r.text);
+          ok++; events += j.accepted; rejected += j.rejected.length;
+          session.acc += j.accepted; session.dup += j.duplicates;
+        }
       }
       $("burst-bar").style.width = `${(done / total) * 100}%`;
       $("burst-info").textContent = `${done}/${total} requests · ${fmt(events)} events`;
@@ -421,10 +445,10 @@ $("burst-go").onclick = async () => {
   const secs = (performance.now() - t0) / 1000;
   renderStats();
   addEntry({
-    title: `Burst · ${total} × ${per} ${preset.label.toLowerCase()}`, status: ok === total ? 200 : 503, ms: secs * 1000,
+    title: `Burst · ${total} × ${per} ${preset.label.toLowerCase()}${kafka ? " → Kafka" : ""}`, status: ok === total ? 200 : 503, ms: secs * 1000,
     chips: [el("span", { className: "badge ok" }, `${fmt(events / secs)} events/s`),
       ...(rejected ? [el("span", { className: "badge err" }, `${fmt(rejected)} rejected`)] : [])],
-    detail: `${ok}/${total} requests OK\n${fmt(events)} events accepted, ${fmt(rejected)} rejected in ${secs.toFixed(2)} s`, issue: ok !== total || rejected > 0,
+    detail: `${ok}/${total} requests OK\n${fmt(events)} events ${kafka ? "published" : "accepted"}, ${fmt(rejected)} rejected in ${secs.toFixed(2)} s`, issue: ok !== total || rejected > 0,
   });
   toast(`Burst done: ${fmt(events)} events in ${secs.toFixed(1)} s`, ok === total ? "ok" : "err");
   $("burst-go").disabled = false;
@@ -457,7 +481,7 @@ function parseMetrics(text) {
 const rates = [];
 let prev = null;
 function setKpi(id, value) {
-  const k = $(id), v = k.querySelector(".value"), txt = fmt(value);
+  const k = $(id), v = k.querySelector(".value"), txt = typeof value === "string" ? value : fmt(value);
   if (v.textContent !== "—" && v.textContent !== txt) { k.classList.add("flash"); setTimeout(() => k.classList.remove("flash"), 450); }
   v.textContent = txt;
 }
@@ -477,7 +501,9 @@ async function poll() {
   $("status-text").textContent = up ? "Sluice online" : "Sluice offline";
   if (!text) return;
   const m = parseMetrics(text), t = performance.now();
-  const accepted = m['sluice_ingest_events_total{outcome="accepted"}'] ?? 0;
+  const accepted = Object.keys(m)
+    .filter((k) => k.startsWith("sluice_ingest_events_total{") && k.includes('outcome="accepted"'))
+    .reduce((sum, k) => sum + m[k], 0);
   if (prev) {
     const rate = Math.max(0, (accepted - prev.accepted) / ((t - prev.t) / 1000));
     rates.push(rate); if (rates.length > 40) rates.shift();
@@ -486,6 +512,7 @@ async function poll() {
   prev = { accepted, t };
   setKpi("k-wal", m.sluice_wal_next_offset);
   setKpi("k-queue", m.sluice_queue_depth ?? 0);
+  setKpi("k-kafka", m.sluice_kafka_lag ?? "off");
   setKpi("k-ch", m['sluice_consumer_lag{consumer="clickhouse"}']);
   setKpi("k-meta", m['sluice_consumer_lag{consumer="meta"}']);
   setKpi("k-dlq", m['sluice_dlq_events_total{destination="meta"}'] ?? 0);

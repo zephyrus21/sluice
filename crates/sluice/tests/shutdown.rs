@@ -32,6 +32,11 @@ fn free_addr() -> String {
 }
 
 fn start(addr: &str, metrics_addr: &str, data_dir: &Path) -> Server {
+    start_with(addr, metrics_addr, data_dir, &[])
+}
+
+/// Like `start`, with extra `serve` flags appended.
+fn start_with(addr: &str, metrics_addr: &str, data_dir: &Path, extra: &[&str]) -> Server {
     let child = Command::new(env!("CARGO_BIN_EXE_sluice"))
         .args([
             "serve",
@@ -44,6 +49,7 @@ fn start(addr: &str, metrics_addr: &str, data_dir: &Path) -> Server {
             "--data-dir",
         ])
         .arg(data_dir)
+        .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -177,4 +183,43 @@ async fn sigterm_under_load_exits_clean_and_keeps_acked_events() {
     for id in &acked {
         assert!(logged.contains(id), "acked event {id} missing from the log");
     }
+}
+
+#[tokio::test]
+async fn serves_http_when_kafka_is_down() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    // A port nothing listens on: the broker is down.
+    let brokers = free_addr();
+    let addr = free_addr();
+    let mut server = start_with(
+        &addr,
+        &free_addr(),
+        data_dir.path(),
+        &["--kafka-brokers", &brokers],
+    );
+    wait_healthy(&client, &addr, &mut server).await;
+
+    let ids: Vec<String> = (0..3).map(|i| format!("kafka-down-{i}")).collect();
+    let res = client
+        .post(format!("http://{addr}/v1/events"))
+        .bearer_auth(KEY)
+        .json(&events_body(&ids))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let pid = server.0.id();
+    let killed = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let status = wait_exit(&mut server, Duration::from_secs(15));
+    assert!(status.success(), "exit status after SIGTERM: {status}");
 }

@@ -16,7 +16,7 @@ use sluice::{
     AppState,
     clickhouse::ClickHouseSink,
     consumer::{ConsumerConfig, run_consumer, store_offset},
-    hash_api_key, inspect,
+    hash_api_key, inspect, kafka,
     meta::{self, MetaSink, Tuning},
     router,
     writer::{FsyncPolicy, rebuild_dedup, spawn_wal_writer},
@@ -98,6 +98,15 @@ struct Serve {
     /// Destinations file (TOML) with the [meta] section. Absent means no Meta consumer.
     #[arg(long, env = "SLUICE_DESTINATIONS")]
     destinations: Option<PathBuf>,
+    /// Kafka bootstrap servers. Absent means no Kafka consumer.
+    #[arg(long, env = "SLUICE_KAFKA_BROKERS")]
+    kafka_brokers: Option<String>,
+    /// Kafka topic to ingest batches from.
+    #[arg(long, env = "SLUICE_KAFKA_TOPIC", default_value = "sluice-events")]
+    kafka_topic: String,
+    /// Kafka consumer group.
+    #[arg(long, env = "SLUICE_KAFKA_GROUP", default_value = "sluice")]
+    kafka_group: String,
     /// Prometheus /metrics address.
     #[arg(long, env = "SLUICE_METRICS_LISTEN", default_value = "0.0.0.0:9090")]
     metrics_listen: SocketAddr,
@@ -301,6 +310,21 @@ async fn serve(cfg: Serve) -> anyhow::Result<()> {
         meta_pixels,
     });
 
+    // Kafka is an ingest source like HTTP: it holds a state (so a sender to the WAL queue) and must stop before `drop(state)`.
+    let kafka = cfg.kafka_brokers.as_ref().map(|brokers| {
+        let (kafka_stop, stop_rx) = oneshot::channel::<()>();
+        let kafka_cfg = kafka::KafkaConfig {
+            brokers: brokers.clone(),
+            topic: cfg.kafka_topic.clone(),
+            group: cfg.kafka_group.clone(),
+        };
+        let handle = tokio::spawn(log_consumer_error(
+            "kafka",
+            kafka::run(kafka_cfg, Arc::clone(&state), stop_rx),
+        ));
+        (kafka_stop, handle)
+    });
+
     let listener = TcpListener::bind(cfg.listen).await?;
     tracing::info!(listen = %cfg.listen, "listening");
     // As PID 1 in a container, SIGTERM (what `docker stop` sends) is ignored unless handled here.
@@ -317,7 +341,7 @@ async fn serve(cfg: Serve) -> anyhow::Result<()> {
         _ = signal::ctrl_c() => {}
         _ = sigterm.recv() => {}
     }
-    // One deadline for the whole shutdown: HTTP, then the writer, then consumers.
+    // One deadline for the whole shutdown: HTTP, then Kafka, then the writer, then consumers.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.shutdown_timeout_secs);
     let _ = stop_tx.send(());
     match tokio::time::timeout_at(deadline, &mut server).await {
@@ -325,6 +349,25 @@ async fn serve(cfg: Serve) -> anyhow::Result<()> {
         Err(_) => {
             server.abort();
             tracing::warn!("http connections still open at shutdown deadline, dropping them");
+        }
+    }
+
+    if let Some((kafka_stop, mut kafka)) = kafka {
+        // The loop finishes or abandons its in-flight message and stores nothing un-acked.
+        let _ = kafka_stop.send(());
+        match tokio::time::timeout_at(deadline, &mut kafka).await {
+            // A failed run was already logged by log_consumer_error.
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::error!(consumer = "kafka", error = %e, "consumer task panicked"),
+            Err(_) => {
+                // Wait for the abort to land, so the task's `state` is dropped before the writer is joined.
+                kafka.abort();
+                let _ = kafka.await;
+                tracing::warn!(
+                    consumer = "kafka",
+                    "kafka still running at shutdown deadline, aborted; its unstored message is redelivered on restart"
+                );
+            }
         }
     }
 
